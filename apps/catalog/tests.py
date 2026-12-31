@@ -1,11 +1,16 @@
 import tempfile
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
-from django.test import TestCase, override_settings
+from django.test import Client, TestCase, override_settings
+from django.test import RequestFactory
+from django.urls import reverse
 from unittest.mock import patch
 from apps.catalog.models import (Attribute, Category, CategoryTranslation, Product, ProductImage, ProductImageTranslation, ProductSlugRedirect, ProductTranslation, ProductVariant, VariantAttributeValue, VariantAttributeValueTranslation)
 from apps.catalog.services import (ProductLookupResult, SeoMetadata, build_seo_metadata, resolve_product_page, set_default_variant, set_primary_product_image, set_variant_attribute_value, update_product_slug)
@@ -377,3 +382,359 @@ class CatalogServiceTests(TestCase):
             lookup.redirect_slug = "new-slug"
         with self.assertRaises(FrozenInstanceError):
             metadata.title = "Changed"
+
+
+class CatalogAdminTests(TestCase):
+    def setUp(self):
+        self.category = Category.objects.create(code="admin-category")
+        self.product = Product.objects.create(category=self.category, code="admin-product")
+        self.user = get_user_model().objects.create_superuser(
+            username="catalog-admin", email="catalog@example.test", password="safe-pass-123"
+        )
+        self.client = Client()
+        self.client.force_login(self.user)
+
+    def _product_data(self, extra=None):
+        data = {
+            "code": self.product.code,
+            "category": str(self.category.pk),
+            "is_active": "on",
+            "display_order": "0",
+        }
+        for prefix in ("translations", "variants", "images", "slug_redirects"):
+            data.update(
+                {
+                    f"{prefix}-TOTAL_FORMS": "0",
+                    f"{prefix}-INITIAL_FORMS": "0",
+                    f"{prefix}-MIN_NUM_FORMS": "0",
+                    f"{prefix}-MAX_NUM_FORMS": "1000",
+                }
+            )
+        if extra:
+            data.update(extra)
+        return data
+
+    def _translation_data(self, translation, slug, language="fa"):
+        data = self._product_data()
+        data.update(
+            {
+                "translations-TOTAL_FORMS": "1",
+                "translations-INITIAL_FORMS": "1",
+                "translations-0-id": str(translation.pk),
+                "translations-0-language": language,
+                "translations-0-name": translation.name,
+                "translations-0-slug": slug,
+                "translations-0-badge_text": translation.badge_text,
+                "translations-0-short_description": translation.short_description,
+                "translations-0-full_description": translation.full_description,
+                "translations-0-meta_title": translation.meta_title,
+                "translations-0-meta_description": translation.meta_description,
+            }
+        )
+        return data
+
+    def _variant_form_data(self, variant, *, default=False, active=True, delete=False):
+        result = {
+            f"variants-{variant.pk}-id": str(variant.pk),
+        }
+        return result
+
+    def _response_errors(self, response):
+        if response.context is None:
+            return response.status_code
+        errors = []
+        for inline_formset in response.context.get("inline_admin_formsets", []):
+            formset = inline_formset.formset
+            errors.append((formset.prefix, formset.non_form_errors(), formset.errors))
+        main_form = response.context.get("adminform")
+        if main_form:
+            errors.append(("main", main_form.form.errors))
+        return repr(errors)
+
+    def test_product_translation_inline_slug_uses_service_and_admin_log(self):
+        translation = ProductTranslation.objects.create(
+            product=self.product, language="fa", name="محصول", slug="before"
+        )
+        response = self.client.post(
+            reverse("admin:catalog_product_change", args=[self.product.pk]),
+            self._translation_data(translation, "پس-از"),
+        )
+        self.assertEqual(response.status_code, 302)
+        translation.refresh_from_db()
+        self.assertEqual(translation.slug, "پس-از")
+        self.assertTrue(
+            ProductSlugRedirect.objects.filter(
+                product=self.product, language="fa", old_slug="before"
+            ).exists()
+        )
+
+    def test_product_translation_inline_reports_slug_collisions_and_language_change(self):
+        translation = ProductTranslation.objects.create(
+            product=self.product, language="fa", name="محصول", slug="before"
+        )
+        other = Product.objects.create(category=self.category, code="admin-other")
+        ProductTranslation.objects.create(product=other, language="fa", name="دیگر", slug="occupied")
+        ProductSlugRedirect.objects.create(product=other, language="fa", old_slug="historical")
+        for slug, language in (("occupied", "fa"), ("historical", "fa"), ("new-en", "en")):
+            with self.subTest(slug=slug, language=language):
+                response = self.client.post(
+                    reverse("admin:catalog_product_change", args=[self.product.pk]),
+                    self._translation_data(translation, slug, language),
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, "error")
+
+    def test_product_variant_inline_switches_and_deletes_default_before_promotion(self):
+        first = ProductVariant.objects.create(product=self.product, sku="admin-default-one", is_default=True)
+        second = ProductVariant.objects.create(product=self.product, sku="admin-default-two")
+        data = self._product_data(
+            {
+                "variants-TOTAL_FORMS": "2",
+                "variants-INITIAL_FORMS": "2",
+                "variants-0-id": str(first.pk),
+                "variants-0-sku": first.sku,
+                "variants-0-is_active": "on",
+                "variants-0-display_order": "0",
+                "variants-1-id": str(second.pk),
+                "variants-1-sku": second.sku,
+                "variants-1-is_active": "on",
+                "variants-1-is_default": "on",
+                "variants-1-display_order": "0",
+            }
+        )
+        response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
+        self.assertEqual(response.status_code, 302, self._response_errors(response))
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertFalse(first.is_default)
+        self.assertTrue(second.is_default)
+
+        third = ProductVariant.objects.create(product=self.product, sku="admin-default-three")
+        data = self._product_data(
+            {
+                "variants-TOTAL_FORMS": "3",
+                "variants-INITIAL_FORMS": "3",
+                "variants-0-id": str(first.pk),
+                "variants-0-sku": first.sku,
+                "variants-0-is_active": "on",
+                "variants-0-display_order": "0",
+                "variants-1-id": str(second.pk),
+                "variants-1-sku": second.sku,
+                "variants-1-is_active": "on",
+                "variants-1-is_default": "on",
+                "variants-1-DELETE": "on",
+                "variants-1-display_order": "0",
+                "variants-2-id": str(third.pk),
+                "variants-2-sku": third.sku,
+                "variants-2-is_active": "on",
+                "variants-2-is_default": "on",
+                "variants-2-display_order": "0",
+            }
+        )
+        response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ProductVariant.objects.filter(pk=second.pk).exists())
+        third.refresh_from_db()
+        self.assertTrue(third.is_default)
+
+    def test_product_variant_inline_rejects_multiple_or_inactive_defaults(self):
+        first = ProductVariant.objects.create(product=self.product, sku="admin-invalid-one")
+        second = ProductVariant.objects.create(product=self.product, sku="admin-invalid-two")
+        data = self._product_data(
+            {
+                "variants-TOTAL_FORMS": "2", "variants-INITIAL_FORMS": "2",
+                "variants-0-id": str(first.pk), "variants-0-sku": first.sku,
+                "variants-0-is_active": "on", "variants-0-is_default": "on", "variants-0-display_order": "0",
+                "variants-1-id": str(second.pk), "variants-1-sku": second.sku,
+                "variants-1-is_active": "on", "variants-1-is_default": "on", "variants-1-display_order": "0",
+            }
+        )
+        response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
+        self.assertEqual(response.status_code, 200)
+        inactive = ProductVariant.objects.create(product=self.product, sku="admin-inactive", is_active=False)
+        data = self._product_data(
+            {
+                "variants-TOTAL_FORMS": "1", "variants-INITIAL_FORMS": "1",
+                "variants-0-id": str(inactive.pk), "variants-0-sku": inactive.sku,
+                "variants-0-is_default": "on", "variants-0-display_order": "0",
+            }
+        )
+        response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
+        self.assertEqual(response.status_code, 200)
+
+    def test_product_image_inline_switches_primary_and_rejects_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            first = ProductImage.objects.create(
+                product=self.product,
+                image=SimpleUploadedFile("admin-one.gif", GIF, content_type="image/gif"),
+                is_primary=True,
+            )
+            second = ProductImage.objects.create(
+                product=self.product,
+                image=SimpleUploadedFile("admin-two.gif", GIF, content_type="image/gif"),
+            )
+            data = self._product_data(
+                {
+                    "images-TOTAL_FORMS": "2", "images-INITIAL_FORMS": "2",
+                    "images-0-id": str(first.pk), "images-0-variant": "", "images-0-display_order": "0",
+                    "images-1-id": str(second.pk), "images-1-variant": "", "images-1-is_primary": "on", "images-1-display_order": "0",
+                }
+            )
+            response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
+            self.assertEqual(response.status_code, 302, self._response_errors(response))
+            first.refresh_from_db()
+            second.refresh_from_db()
+            self.assertFalse(first.is_primary)
+            self.assertTrue(second.is_primary)
+
+            variant = ProductVariant.objects.create(product=self.product, sku="admin-image-variant")
+            bad_image = ProductImage.objects.create(
+                product=self.product,
+                variant=variant,
+                image=SimpleUploadedFile("admin-variant.gif", GIF, content_type="image/gif"),
+            )
+            invalid = self._product_data(
+                {
+                    "images-TOTAL_FORMS": "1", "images-INITIAL_FORMS": "1",
+                    "images-0-id": str(bad_image.pk), "images-0-variant": str(variant.pk),
+                    "images-0-is_primary": "on", "images-0-display_order": "0",
+                }
+            )
+            response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), invalid)
+            self.assertEqual(response.status_code, 200)
+            bad_image.delete()
+
+            third = ProductImage.objects.create(
+                product=self.product,
+                image=SimpleUploadedFile("admin-three.gif", GIF, content_type="image/gif"),
+            )
+            multiple = self._product_data(
+                {
+                    "images-TOTAL_FORMS": "3", "images-INITIAL_FORMS": "3",
+                    "images-0-id": str(first.pk), "images-0-is_primary": "on", "images-0-display_order": "0",
+                    "images-1-id": str(second.pk), "images-1-display_order": "0",
+                    "images-2-id": str(third.pk), "images-2-is_primary": "on", "images-2-display_order": "0",
+                }
+            )
+            response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), multiple)
+            self.assertEqual(response.status_code, 200)
+
+    def test_standalone_translation_slug_edit_uses_service(self):
+        translation = ProductTranslation.objects.create(
+            product=self.product, language="fa", name="محصول", slug="old"
+        )
+        response = self.client.post(
+            reverse("admin:catalog_producttranslation_change", args=[translation.pk]),
+            {
+                "product": str(self.product.pk), "language": "fa", "name": "محصول",
+                "slug": "new", "badge_text": "", "short_description": "",
+                "full_description": "", "meta_title": "", "meta_description": "",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        translation.refresh_from_db()
+        self.assertEqual(translation.slug, "new")
+        self.assertTrue(ProductSlugRedirect.objects.filter(product=self.product, language="fa", old_slug="old").exists())
+
+    def test_redirect_admin_permissions(self):
+        other = Product.objects.create(category=self.category, code="redirect-target")
+        redirect = ProductSlugRedirect.objects.create(product=other, language="fa", old_slug="redirect-old")
+        self.assertEqual(self.client.get(reverse("admin:catalog_productslugredirect_add")).status_code, 403)
+        change_url = reverse("admin:catalog_productslugredirect_change", args=[redirect.pk])
+        self.assertEqual(self.client.get(change_url).status_code, 200)
+        request = RequestFactory().get(change_url)
+        request.user = self.user
+        redirect_admin = admin.site._registry[ProductSlugRedirect]
+        self.assertFalse(redirect_admin.has_change_permission(request, redirect))
+        self.assertEqual(self.client.post(change_url, {}).status_code, 403)
+        self.assertEqual(self.client.get(reverse("admin:catalog_productslugredirect_delete", args=[redirect.pk])).status_code, 200)
+
+        staff = get_user_model().objects.create_user(
+            username="catalog-staff", password="safe-pass-123", is_staff=True
+        )
+        staff.user_permissions.add(Permission.objects.get(codename="delete_productslugredirect"))
+        staff_client = Client()
+        staff_client.force_login(staff)
+        self.assertEqual(staff_client.get(reverse("admin:catalog_productslugredirect_delete", args=[redirect.pk])).status_code, 403)
+
+    def test_attribute_admin_rejects_type_change_with_existing_values(self):
+        attribute = Attribute.objects.create(code="admin-attribute", data_type=Attribute.DataType.NUMBER)
+        VariantAttributeValue.objects.create(variant=ProductVariant.objects.create(product=self.product, sku="attribute-sku"), attribute=attribute, numeric_value="1")
+        response = self.client.post(
+            reverse("admin:catalog_attribute_change", args=[attribute.pk]),
+            {
+                "code": attribute.code, "data_type": Attribute.DataType.BOOLEAN,
+                "unit_code": "", "display_order": "0",
+                "translations-TOTAL_FORMS": "0", "translations-INITIAL_FORMS": "0",
+                "translations-MIN_NUM_FORMS": "0", "translations-MAX_NUM_FORMS": "1000",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        attribute.refresh_from_db()
+        self.assertEqual(attribute.data_type, Attribute.DataType.NUMBER)
+
+    def _post_attribute_value(self, attribute, data, value=None):
+        variant, _ = ProductVariant.objects.get_or_create(
+            product=self.product, sku="catalog-admin-variant"
+        )
+        if value:
+            url = reverse("admin:catalog_variantattributevalue_change", args=[value.pk])
+        else:
+            url = reverse("admin:catalog_variantattributevalue_add")
+        payload = {
+            "variant": str(variant.pk),
+            "attribute": str(attribute.pk),
+            "numeric_value": "",
+            "boolean_value": "",
+            "text_fa": "",
+            "text_en": "",
+            "text_ar": "",
+        }
+        payload.update(data)
+        return self.client.post(url, payload)
+
+    def test_attribute_value_admin_number_boolean_and_text_workflows(self):
+        number = Attribute.objects.create(code="admin-number", data_type=Attribute.DataType.NUMBER)
+        response = self._post_attribute_value(number, {"numeric_value": "12.500"})
+        self.assertEqual(response.status_code, 302)
+        variant = ProductVariant.objects.get(product=self.product, sku="catalog-admin-variant")
+        number_value = VariantAttributeValue.objects.get(variant=variant, attribute=number)
+        self.assertEqual(number_value.numeric_value, Decimal("12.500"))
+
+        boolean = Attribute.objects.create(code="admin-boolean", data_type=Attribute.DataType.BOOLEAN)
+        response = self._post_attribute_value(boolean, {"boolean_value": "false"})
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(VariantAttributeValue.objects.get(variant=variant, attribute=boolean).boolean_value)
+
+        text = Attribute.objects.create(code="admin-text", data_type=Attribute.DataType.TEXT)
+        response = self._post_attribute_value(text, {"text_fa": "رنگ", "text_en": "Color"})
+        self.assertEqual(response.status_code, 302)
+        text_value = VariantAttributeValue.objects.get(variant=variant, attribute=text)
+        response = self._post_attribute_value(text, {"text_fa": "", "text_en": "Color"}, text_value)
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(text_value.translations.filter(language="fa").exists())
+        self.assertEqual(text_value.translations.get(language="en").text_value, "Color")
+
+        response = self._post_attribute_value(text, {"text_fa": "", "text_en": ""}, text_value)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(text_value.translations.filter(language="en").exists())
+
+    def test_attribute_value_admin_rejects_mismatched_fields(self):
+        number = Attribute.objects.create(code="admin-number-invalid", data_type=Attribute.DataType.NUMBER)
+        response = self._post_attribute_value(number, {"numeric_value": "2", "text_fa": "متن"})
+        self.assertEqual(response.status_code, 200)
+        boolean = Attribute.objects.create(code="admin-boolean-invalid", data_type=Attribute.DataType.BOOLEAN)
+        response = self._post_attribute_value(boolean, {"boolean_value": "true", "numeric_value": "2"})
+        self.assertEqual(response.status_code, 200)
+        text = Attribute.objects.create(code="admin-text-invalid", data_type=Attribute.DataType.TEXT)
+        response = self._post_attribute_value(text, {"text_fa": "متن", "numeric_value": "2"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_catalog_admin_changelists_render(self):
+        for model_name in (
+            "product", "category", "productvariant", "productimage", "attribute",
+            "variantattributevalue", "productslugredirect",
+        ):
+            with self.subTest(model=model_name):
+                response = self.client.get(reverse(f"admin:catalog_{model_name}_changelist"))
+                self.assertEqual(response.status_code, 200)
