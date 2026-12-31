@@ -10,22 +10,95 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path):
+    # Load simple KEY=value entries without replacing values already set by the shell.
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, separator, value = line.partition("=")
+        if not separator or not key.strip():
+            continue
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+def _env_bool(name, default=False):
+    # Parse familiar true and false strings and reject ambiguous values early.
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise ImproperlyConfigured(f"{name} must be a boolean value.")
+
+
+def _env_list(name, default=None):
+    # Split comma-separated settings and omit empty entries around commas.
+    value = os.environ.get(name)
+    if value is None:
+        return list(default or [])
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _env_int(name, default):
+    # Convert integer settings once and report a useful Django configuration error.
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ImproperlyConfigured(f"{name} must be an integer.") from exc
+
+
+_load_dotenv(BASE_DIR / ".env")
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-uo2_9hunvo28&*fnibjy&=j2#$6%5i8@b8x4kaqwy53ve7so1%'
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = _env_bool("DJANGO_DEBUG", False)
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = _env_list("DJANGO_ALLOWED_HOSTS")
+CSRF_TRUSTED_ORIGINS = _env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
+
+if not DEBUG:
+    # Refuse unsafe production defaults before Django starts serving requests.
+    if not SECRET_KEY:
+        raise ImproperlyConfigured("DJANGO_SECRET_KEY is required when DJANGO_DEBUG is false.")
+    if not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
+        raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS must contain explicit hosts in production.")
+    valid_origins = [
+        origin for origin in CSRF_TRUSTED_ORIGINS
+        if urlsplit(origin).scheme in {"http", "https"} and urlsplit(origin).netloc
+    ]
+    if not valid_origins:
+        raise ImproperlyConfigured("DJANGO_CSRF_TRUSTED_ORIGINS must include an http:// or https:// origin in production.")
 
 
 # Application definition
@@ -77,12 +150,69 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+DB_ENGINE = os.environ.get("DB_ENGINE", "").strip().lower()
+POSTGRES_DB = os.environ.get("POSTGRES_DB", "").strip()
+POSTGRES_USER = os.environ.get("POSTGRES_USER", "").strip()
+POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "")
+POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "").strip()
+POSTGRES_PORT = _env_int("POSTGRES_PORT", 5432)
+POSTGRES_SSLMODE = os.environ.get("POSTGRES_SSLMODE", "").strip()
+DB_CONN_MAX_AGE = _env_int("DB_CONN_MAX_AGE", 60)
+
+if DB_ENGINE in {"sqlite", "sqlite3"}:
+    # An explicit local SQLite choice takes precedence over PostgreSQL values in the dotenv file.
+    if not DEBUG:
+        raise ImproperlyConfigured("SQLite is only available when DJANGO_DEBUG is true.")
+    DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+elif DB_ENGINE in {"postgres", "postgresql"} or POSTGRES_DB:
+    # Require a complete connection target and keep long-lived connections health-checked.
+    missing = [name for name, value in (
+        ("POSTGRES_DB", POSTGRES_DB),
+        ("POSTGRES_USER", POSTGRES_USER),
+        ("POSTGRES_HOST", POSTGRES_HOST),
+    ) if not value]
+    if not DEBUG and not POSTGRES_PASSWORD:
+        missing.append("POSTGRES_PASSWORD")
+    if missing:
+        raise ImproperlyConfigured("Missing PostgreSQL settings: " + ", ".join(missing))
+    if not 1 <= POSTGRES_PORT <= 65535:
+        raise ImproperlyConfigured("POSTGRES_PORT must be between 1 and 65535.")
+    if DB_CONN_MAX_AGE < 0:
+        raise ImproperlyConfigured("DB_CONN_MAX_AGE cannot be negative.")
+    if POSTGRES_SSLMODE and POSTGRES_SSLMODE not in {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}:
+        raise ImproperlyConfigured("POSTGRES_SSLMODE is not a supported PostgreSQL SSL mode.")
+    database_options = {"sslmode": POSTGRES_SSLMODE} if POSTGRES_SSLMODE else {}
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": POSTGRES_DB,
+            "USER": POSTGRES_USER,
+            "PASSWORD": POSTGRES_PASSWORD,
+            "HOST": POSTGRES_HOST,
+            "PORT": POSTGRES_PORT,
+            "CONN_MAX_AGE": DB_CONN_MAX_AGE,
+            "CONN_HEALTH_CHECKS": True,
+            "OPTIONS": database_options,
+        }
     }
-}
+elif DEBUG:
+    # Keep the original SQLite development path when no PostgreSQL target is configured.
+    DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+else:
+    raise ImproperlyConfigured("Configure PostgreSQL with DB_ENGINE and POSTGRES_* settings in production.")
+
+
+USE_X_FORWARDED_PROTO = _env_bool("USE_X_FORWARDED_PROTO", not DEBUG)
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if USE_X_FORWARDED_PROTO else None
+SECURE_SSL_REDIRECT = _env_bool("DJANGO_SECURE_SSL_REDIRECT", not DEBUG)
+SESSION_COOKIE_SECURE = _env_bool("DJANGO_SESSION_COOKIE_SECURE", not DEBUG)
+CSRF_COOKIE_SECURE = _env_bool("DJANGO_CSRF_COOKIE_SECURE", not DEBUG)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+X_FRAME_OPTIONS = "DENY"
+SECURE_HSTS_SECONDS = _env_int("DJANGO_SECURE_HSTS_SECONDS", 0 if DEBUG else 300)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
+SECURE_HSTS_PRELOAD = _env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
 
 
 # Password validation
@@ -129,6 +259,11 @@ STATIC_URL = 'static/'
 
 MAILERS = {
     'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        # Keep console output locally and select SMTP outside debug mode for deployment checks.
+        'BACKEND': (
+            'django.core.mail.backends.console.EmailBackend'
+            if DEBUG
+            else 'django.core.mail.backends.smtp.EmailBackend'
+        ),
     },
 }
