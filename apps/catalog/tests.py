@@ -1,3 +1,6 @@
+# These tests cover catalog model constraints, service rules, and real Django Admin workflows.
+# Model and service tests verify database safety, slug history, typed values, and query counts.
+# Admin tests use logged-in users and HTTP form posts to check validation and save behavior.
 import tempfile
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
@@ -19,11 +22,13 @@ GIF = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\
 
 
 class CatalogModelTests(TestCase):
+    # Create a category, product, and variant used by the model-rule checks below.
     def setUp(self):
         self.category = Category.objects.create(code="pipes")
         self.product = Product.objects.create(category=self.category, code="item")
         self.variant = ProductVariant.objects.create(product=self.product, sku="sku")
 
+    # Create translated rows and verify Unicode slugs plus per-language uniqueness constraints.
     def test_translations_uniqueness_unicode_slugs_and_redirect(self):
         CategoryTranslation.objects.create(category=self.category, language="fa", name="دسته", slug="دسته‌بندی")
         with self.assertRaises(IntegrityError), transaction.atomic():
@@ -36,6 +41,7 @@ class CatalogModelTests(TestCase):
         ProductTranslation.objects.create(product=other, language="ar", name="منتج", slug="منتج")
         ProductSlugRedirect.objects.create(product=self.product, language="fa", old_slug="قديم")
 
+    # Create variants and verify the database allows only one active default per product.
     def test_variant_default_constraints(self):
         ProductVariant.objects.create(product=self.product, sku="default", is_default=True)
         with self.assertRaises(IntegrityError), transaction.atomic():
@@ -44,6 +50,7 @@ class CatalogModelTests(TestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             ProductVariant.objects.create(product=other_product, sku="inactive-default", is_default=True, is_active=False)
 
+    # Create images and verify primary-image rules, ownership validation, and SET_NULL behavior.
     def test_product_image_constraints_clean_and_set_null(self):
         with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
             image = SimpleUploadedFile("tiny.gif", GIF, content_type="image/gif")
@@ -64,6 +71,7 @@ class CatalogModelTests(TestCase):
             self.assertIsNone(variant_image.variant_id)
             cover.delete()
 
+    # Create typed attributes and values, then check type validation and PROTECT behavior.
     def test_attribute_values_and_protection(self):
         attr = Attribute.objects.create(code="size", data_type=Attribute.DataType.NUMBER)
         value = VariantAttributeValue.objects.create(variant=self.variant, attribute=attr, numeric_value="2.500")
@@ -89,6 +97,7 @@ class CatalogModelTests(TestCase):
         with self.assertRaises(ProtectedError):
             self.category.delete()
 
+    # Create dependent catalog rows and verify parent deletion removes their children.
     def test_cascades(self):
         translation = ProductTranslation.objects.create(product=self.product, language="en", name="Item", slug="item-en")
         redirect = ProductSlugRedirect.objects.create(product=self.product, language="en", old_slug="old-item")
@@ -98,6 +107,7 @@ class CatalogModelTests(TestCase):
         self.assertFalse(ProductSlugRedirect.objects.filter(pk=redirect.pk).exists())
         self.assertFalse(ProductVariant.objects.filter(pk=variant.pk).exists())
 
+    # Create redirects in multiple languages and verify old-slug uniqueness is language-scoped.
     def test_redirect_uniqueness_is_language_scoped(self):
         second_product = Product.objects.create(category=self.category, code="redirect-second")
         ProductSlugRedirect.objects.create(product=self.product, language="fa", old_slug="past-name")
@@ -106,6 +116,7 @@ class CatalogModelTests(TestCase):
         ProductSlugRedirect.objects.create(product=second_product, language="ar", old_slug="past-name")
         self.assertEqual(ProductSlugRedirect.objects.filter(old_slug="past-name").count(), 2)
 
+    # Create image alt-text rows and verify defaults plus one row per language.
     def test_image_alt_text_persists_defaults_and_is_unique(self):
         with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
             image = ProductImage.objects.create(
@@ -123,6 +134,7 @@ class CatalogModelTests(TestCase):
 
 
 class CatalogServiceTests(TestCase):
+    # Prepare shared product, translation, and variant records for service tests.
     def setUp(self):
         self.category = Category.objects.create(code="service-category")
         self.product = Product.objects.create(category=self.category, code="service-product")
@@ -131,6 +143,7 @@ class CatalogServiceTests(TestCase):
         )
         self.variant = ProductVariant.objects.create(product=self.product, sku="service-sku")
 
+    # Rename a slug using Unicode text and verify no-op and redirect behavior.
     def test_update_slug_unicode_noop_and_redirect(self):
         updated = update_product_slug(self.translation, "  محصول-جدید  ")
         self.assertEqual(updated.slug, "محصول-جدید")
@@ -145,6 +158,7 @@ class CatalogServiceTests(TestCase):
         self.assertEqual(same.slug, "محصول-جدید")
         self.assertFalse(ProductSlugRedirect.objects.filter(old_slug="محصول-جدید").exists())
 
+    # Rename through multiple slugs and verify the oldest address resolves in one hop.
     def test_slug_rename_chain_and_round_trip_resolve_in_one_hop(self):
         translation = update_product_slug(self.translation, "middle")
         translation = update_product_slug(translation, "final")
@@ -164,6 +178,7 @@ class CatalogServiceTests(TestCase):
         self.assertIsNone(resolved.redirect_slug)
         self.assertEqual(resolved.translation.pk, translation.pk)
 
+    # Submit invalid and already-used slugs and verify the service raises validation errors.
     def test_update_slug_rejects_invalid_and_conflicting_values(self):
         for bad_slug in ("", "   ", "not valid"):
             with self.subTest(slug=bad_slug), self.assertRaises(ValidationError):
@@ -184,6 +199,7 @@ class CatalogServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             update_product_slug(self.translation, "reserved-history")
 
+    # Force redirect creation to fail and verify the atomic transaction restores the old slug.
     def test_failed_redirect_creation_rolls_back_slug_update(self):
         with patch(
             "apps.catalog.services.ProductSlugRedirect.objects.update_or_create",
@@ -195,6 +211,7 @@ class CatalogServiceTests(TestCase):
         self.assertEqual(self.translation.slug, "start")
         self.assertFalse(ProductSlugRedirect.objects.filter(old_slug="start").exists())
 
+    # Switch the default variant and try an inactive target, checking both results.
     def test_default_variant_switch_and_inactive_guard_uses_database_state(self):
         first = set_default_variant(self.variant)
         second = ProductVariant.objects.create(product=self.product, sku="service-sku-two")
@@ -210,6 +227,7 @@ class CatalogServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             set_default_variant(stale_active)
 
+    # Switch product-level primary images and verify a variant image cannot become primary.
     def test_primary_image_switch_and_variant_image_rejection(self):
         with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
             first = ProductImage.objects.create(
@@ -235,6 +253,7 @@ class CatalogServiceTests(TestCase):
             with self.assertRaises(ValidationError):
                 set_primary_product_image(variant_image)
 
+    # Save exact decimal values and reject incompatible types or existing text translations.
     def test_number_attribute_values_types_and_existing_translation_guard(self):
         attribute = Attribute.objects.create(code="numeric-service", data_type=Attribute.DataType.NUMBER)
         for supplied in (Decimal("1.25"), 2, "3.125"):
@@ -259,6 +278,7 @@ class CatalogServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             set_variant_attribute_value(self.variant, attribute, numeric_value=5)
 
+    # Save boolean values and reject input fields that conflict with the BOOLEAN type.
     def test_boolean_attribute_values_and_conflicts(self):
         attribute = Attribute.objects.create(code="boolean-service", data_type=Attribute.DataType.BOOLEAN)
         self.assertTrue(set_variant_attribute_value(self.variant, attribute, boolean_value=True).boolean_value)
@@ -275,6 +295,7 @@ class CatalogServiceTests(TestCase):
                 self.variant, attribute, boolean_value=True, text_translations={"fa": "بله"}
             )
 
+    # Upsert selected text languages, retain omitted rows, and reject invalid text values.
     def test_text_attribute_partial_upsert_and_validation(self):
         attribute = Attribute.objects.create(code="text-service", data_type=Attribute.DataType.TEXT)
         value = set_variant_attribute_value(
@@ -299,6 +320,7 @@ class CatalogServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             set_variant_attribute_value(self.variant, attribute)
 
+    # Resolve active and redirected pages and verify the expected database query budgets.
     def test_resolve_active_and_redirect_query_budgets(self):
         ProductTranslation.objects.create(
             product=self.product, language="en", name="Product", slug="english"
@@ -316,6 +338,7 @@ class CatalogServiceTests(TestCase):
             self.assertEqual(result.translation.pk, self.translation.pk)
             self.assertEqual(result.redirect_slug, "start")
 
+    # Try invalid languages and unavailable targets and verify they return no page result.
     def test_resolve_product_page_returns_none_for_invalid_unavailable_targets(self):
         self.assertIsNone(resolve_product_page("xx", "start"))
         self.assertIsNone(resolve_product_page("fa", ""))
@@ -336,6 +359,7 @@ class CatalogServiceTests(TestCase):
         ProductSlugRedirect.objects.create(product=no_fa, language="fa", old_slug="missing-target-language")
         self.assertIsNone(resolve_product_page("fa", "missing-target-language"))
 
+    # Build metadata from explicit and fallback text, then check configured length limits.
     def test_seo_metadata_precedence_fallbacks_and_length_limits(self):
         translation = ProductTranslation(
             product=self.product,
@@ -375,6 +399,7 @@ class CatalogServiceTests(TestCase):
         translation.full_description = "English   description"
         self.assertEqual(build_seo_metadata(translation).description, "English description")
 
+    # Create service result objects and verify frozen dataclasses cannot be changed.
     def test_service_return_contracts_are_immutable(self):
         lookup = ProductLookupResult(translation=self.translation)
         metadata = SeoMetadata(title="Title", description="Description")
@@ -385,6 +410,7 @@ class CatalogServiceTests(TestCase):
 
 
 class CatalogAdminTests(TestCase):
+    # Set up a logged-in superuser, a product, and temporary storage for image upload tests.
     def setUp(self):
         self.category = Category.objects.create(code="admin-category")
         self.product = Product.objects.create(category=self.category, code="admin-product")
@@ -451,6 +477,7 @@ class CatalogAdminTests(TestCase):
             errors.append(("main", main_form.form.errors))
         return repr(errors)
 
+    # Post an inline slug edit and verify redirect creation and safe Admin change logging.
     def test_product_translation_inline_slug_uses_service_and_admin_log(self):
         translation = ProductTranslation.objects.create(
             product=self.product, language="fa", name="محصول", slug="before"
@@ -468,6 +495,7 @@ class CatalogAdminTests(TestCase):
             ).exists()
         )
 
+    # Submit active/redirect slug conflicts and a combined language/slug change; expect form errors.
     def test_product_translation_inline_reports_slug_collisions_and_language_change(self):
         translation = ProductTranslation.objects.create(
             product=self.product, language="fa", name="محصول", slug="before"
@@ -484,6 +512,7 @@ class CatalogAdminTests(TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertContains(response, "error")
 
+    # Delete the old default and promote another variant through the safe inline save sequence.
     def test_product_variant_inline_switches_and_deletes_default_before_promotion(self):
         first = ProductVariant.objects.create(product=self.product, sku="admin-default-one", is_default=True)
         second = ProductVariant.objects.create(product=self.product, sku="admin-default-two")
@@ -537,6 +566,7 @@ class CatalogAdminTests(TestCase):
         third.refresh_from_db()
         self.assertTrue(third.is_default)
 
+    # Submit multiple defaults and an inactive default, then verify both are rejected.
     def test_product_variant_inline_rejects_multiple_or_inactive_defaults(self):
         first = ProductVariant.objects.create(product=self.product, sku="admin-invalid-one")
         second = ProductVariant.objects.create(product=self.product, sku="admin-invalid-two")
@@ -562,6 +592,7 @@ class CatalogAdminTests(TestCase):
         response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), data)
         self.assertEqual(response.status_code, 200)
 
+    # Switch primary images and submit invalid variant-linked or duplicate primary selections.
     def test_product_image_inline_switches_primary_and_rejects_invalid_rows(self):
         with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
             first = ProductImage.objects.create(
@@ -619,6 +650,7 @@ class CatalogAdminTests(TestCase):
             response = self.client.post(reverse("admin:catalog_product_change", args=[self.product.pk]), multiple)
             self.assertEqual(response.status_code, 200)
 
+    # Edit a standalone translation slug and verify a redirect row is created.
     def test_standalone_translation_slug_edit_uses_service(self):
         translation = ProductTranslation.objects.create(
             product=self.product, language="fa", name="محصول", slug="old"
@@ -636,6 +668,7 @@ class CatalogAdminTests(TestCase):
         self.assertEqual(translation.slug, "new")
         self.assertTrue(ProductSlugRedirect.objects.filter(product=self.product, language="fa", old_slug="old").exists())
 
+    # Check redirect add/change restrictions and allow deletion only to a superuser.
     def test_redirect_admin_permissions(self):
         other = Product.objects.create(category=self.category, code="redirect-target")
         redirect = ProductSlugRedirect.objects.create(product=other, language="fa", old_slug="redirect-old")
@@ -657,6 +690,7 @@ class CatalogAdminTests(TestCase):
         staff_client.force_login(staff)
         self.assertEqual(staff_client.get(reverse("admin:catalog_productslugredirect_delete", args=[redirect.pk])).status_code, 403)
 
+    # Change an attribute type while values exist and verify the Admin form rejects it.
     def test_attribute_admin_rejects_type_change_with_existing_values(self):
         attribute = Attribute.objects.create(code="admin-attribute", data_type=Attribute.DataType.NUMBER)
         VariantAttributeValue.objects.create(variant=ProductVariant.objects.create(product=self.product, sku="attribute-sku"), attribute=attribute, numeric_value="1")
@@ -693,6 +727,7 @@ class CatalogAdminTests(TestCase):
         payload.update(data)
         return self.client.post(url, payload)
 
+    # Post all three typed value workflows and verify text-language clearing behavior.
     def test_attribute_value_admin_number_boolean_and_text_workflows(self):
         number = Attribute.objects.create(code="admin-number", data_type=Attribute.DataType.NUMBER)
         response = self._post_attribute_value(number, {"numeric_value": "12.500"})
@@ -719,6 +754,7 @@ class CatalogAdminTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(text_value.translations.filter(language="en").exists())
 
+    # Submit fields that do not match each data type and verify readable Admin form errors.
     def test_attribute_value_admin_rejects_mismatched_fields(self):
         number = Attribute.objects.create(code="admin-number-invalid", data_type=Attribute.DataType.NUMBER)
         response = self._post_attribute_value(number, {"numeric_value": "2", "text_fa": "متن"})
@@ -730,6 +766,7 @@ class CatalogAdminTests(TestCase):
         response = self._post_attribute_value(text, {"text_fa": "متن", "numeric_value": "2"})
         self.assertEqual(response.status_code, 200)
 
+    # Request each catalog changelist and verify Admin configuration renders successfully.
     def test_catalog_admin_changelists_render(self):
         for model_name in (
             "product", "category", "productvariant", "productimage", "attribute",

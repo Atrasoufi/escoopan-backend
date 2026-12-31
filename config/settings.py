@@ -37,6 +37,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    # Explicit AppConfig paths load the local apps and their Persian Admin menu names.
     'apps.core.apps.CoreConfig',
     'apps.catalog.apps.CatalogConfig',
     'apps.reviews.apps.ReviewsConfig',
@@ -106,6 +107,8 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/6.1/topics/i18n/
 
+# Persian is Django's active UI language, which enables its native Persian RTL Admin interface.
+# Extra language switching and URL localization settings are intentionally handled in a later step.
 LANGUAGE_CODE = "fa"
 
 TIME_ZONE = 'UTC'
