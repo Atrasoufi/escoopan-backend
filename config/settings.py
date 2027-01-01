@@ -110,16 +110,20 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'rest_framework',
+    'corsheaders',
     # Explicit AppConfig paths load the local apps and their Persian Admin menu names.
     'apps.core.apps.CoreConfig',
     'apps.catalog.apps.CatalogConfig',
     'apps.reviews.apps.ReviewsConfig',
     'apps.support.apps.SupportConfig',
+    'apps.api.apps.ApiConfig',
 ]
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -128,6 +132,29 @@ MIDDLEWARE = [
 ]
 
 ROOT_URLCONF = 'config.urls'
+
+# Limit browser API access to trusted site origins and keep JSON as the production output.
+CORS_ALLOWED_ORIGINS = _env_list(
+    "DJANGO_CORS_ALLOWED_ORIGINS",
+    default=["http://127.0.0.1:3000", "http://localhost:3000"] if DEBUG else [],
+)
+if not DEBUG:
+    invalid_cors_origins = [
+        origin for origin in CORS_ALLOWED_ORIGINS
+        if urlsplit(origin).scheme not in {"http", "https"} or not urlsplit(origin).netloc
+    ]
+    if invalid_cors_origins:
+        raise ImproperlyConfigured("DJANGO_CORS_ALLOWED_ORIGINS entries must be http:// or https:// origins.")
+CORS_ALLOW_ALL_ORIGINS = False
+
+REST_FRAMEWORK = {
+    "DEFAULT_RENDERER_CLASSES": [
+        "rest_framework.renderers.JSONRenderer",
+        *(["rest_framework.renderers.BrowsableAPIRenderer"] if DEBUG else []),
+    ],
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    "DEFAULT_THROTTLE_RATES": {"support_ticket": "10/hour"},
+}
 
 TEMPLATES = [
     {
@@ -252,6 +279,9 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / "staticfiles"
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
 
 
 # Email
